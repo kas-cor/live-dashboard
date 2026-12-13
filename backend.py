@@ -720,7 +720,7 @@ def crypto(ids: str = "bitcoin,ethereum,monero"):
         return {"bitcoin": {"price": 0, "change24": 0}}
 
 # --- Server Status (SSH Agent) ---
-SERVER_CACHE = {"data": None, "ts": 0}
+SERVER_CACHE: dict = {"data": None, "ts": 0}
 
 def ssh_collect(host, port=22, user="root"):
     """Collect server metrics via SSH. Returns dict or None on failure."""
@@ -826,14 +826,40 @@ try:
 except Exception:
     SERVERS_CONFIG = {}
 
+# The dashboard widget ID is also the key used by /api/config.
+SERVER_WIDGET_IDS = {"otdelka-store": "otdelka"}
+
+
+def server_config(sid):
+    widget_id = SERVER_WIDGET_IDS.get(sid, sid)
+    config = get_widget_config_dict(widget_id)
+    if widget_id != sid:
+        return {**get_widget_config_dict(sid), **config}
+    return config
+
+
 @app.get("/api/server-status")
 def get_server_status():
     now = time.time()
-    if SERVER_CACHE["data"] and (now - SERVER_CACHE["ts"]) < 15:
-        return SERVER_CACHE["data"]
-    results = {}
+    cached = SERVER_CACHE["data"] or {}
+    fresh = now - SERVER_CACHE["ts"] < 15
+    results: dict[str, dict] = {}
+    servers = []
+
+    def disabled(sid, cfg):
+        alert_service.reset_streak(f"{sid}|Offline")
+        return {"id": sid, "name": cfg["name"], "online": None, "alerts": []}
+
+    for sid, cfg in SERVERS_CONFIG.items():
+        enabled = server_config(sid).get("alertOfflineEnabled", True)
+        if fresh and sid in cached and enabled == (cached[sid].get("online") is not None):
+            results[sid] = cached[sid]
+        elif not enabled:
+            results[sid] = disabled(sid, cfg)
+        else:
+            servers.append((sid, cfg))
+
     # Check servers concurrently so one slow SSH target cannot delay every widget.
-    servers = list(SERVERS_CONFIG.items())
     if servers:
         with ThreadPoolExecutor(max_workers=min(len(servers), 8)) as pool:
             collected = list(pool.map(
@@ -842,6 +868,11 @@ def get_server_status():
     else:
         collected = []
     for (sid, cfg), data in zip(servers, collected):
+        # Settings may have changed while SSH was waiting for a response.
+        config = server_config(sid)
+        if not config.get("alertOfflineEnabled", True):
+            results[sid] = disabled(sid, cfg)
+            continue
         if not isinstance(data, dict):
             data = {"online": False, "cpu": 0, "ram": 0, "disk": 0, "uptime": "OFFLINE",
                     "load1": 0, "load5": 0, "load15": 0, "cpu_model": "",
@@ -854,7 +885,6 @@ def get_server_status():
             metrics = {"cpu": results[sid].get("cpu", 0),
                        "ram": results[sid].get("ram", 0),
                        "disk": results[sid].get("disk", 0)}
-            config = get_widget_config_dict(sid)
             new_alerts = alert_service.check_metrics(results[sid].get("name", sid),
                                                      sid, results[sid].get("name", sid),
                                                      metrics, config)
@@ -866,43 +896,30 @@ def get_server_status():
             if new_alerts:
                 _fire_webhook(new_alerts)
         else:
-            # Server offline alert check
-            config = get_widget_config_dict(sid)
-            if config.get("alertOfflineEnabled", True):
-                alert_key = f"{sid}|Offline"
-                should_alert, hits = alert_service._increment_consecutive(alert_key)
-                if should_alert:
-                    alert_data = {
-                        "widget_id": sid,
-                        "widget_title": f"Server Status ({cfg['name']})",
-                        "metric": "Доступность",
-                        "value": 0,
-                        "threshold": 0,
-                        "unit": "",
-                        "consecutive_hits": hits,
-                        "consecutive_threshold": ALERT_CONSECUTIVE_THRESHOLD,
-                        "description": f"Server Status ({cfg['name']}): сервер НЕДОСТУПЕН (Offline).\nНет ответа по SSH — проверьте соединение.\nАлерт сработал после {hits} последовательных проверок."
-                    }
-                    _fire_webhook([alert_data])
-                    results[sid]["alerts"] = [alert_data]
-                else:
-                    # Show pending with consecutive count
-                    results[sid]["alerts"] = [{
-                        "widget_id": sid,
-                        "widget_title": f"Server Status ({cfg['name']})",
-                        "metric": "Доступность",
-                        "value": 0,
-                        "threshold": 0,
-                        "unit": "",
-                        "consecutive_hits": hits,
-                        "consecutive_threshold": ALERT_CONSECUTIVE_THRESHOLD,
-                        "description": None
-                    }]
-            else:
-                results[sid]["alerts"] = []
+            should_alert, hits = alert_service._increment_consecutive(f"{sid}|Offline")
+            alert_data = {
+                "widget_id": sid,
+                "widget_title": f"Server Status ({cfg['name']})",
+                "metric": "Доступность",
+                "value": 0,
+                "threshold": 0,
+                "unit": "",
+                "consecutive_hits": hits,
+                "consecutive_threshold": ALERT_CONSECUTIVE_THRESHOLD,
+                "description": None,
+            }
+            if should_alert:
+                alert_data["description"] = (
+                    f"Server Status ({cfg['name']}): сервер НЕДОСТУПЕН (Offline).\n"
+                    "Нет ответа по SSH — проверьте соединение.\n"
+                    f"Алерт сработал после {hits} последовательных проверок."
+                )
+                _fire_webhook([alert_data])
+            results[sid]["alerts"] = [alert_data]
     
     SERVER_CACHE["data"] = results
-    SERVER_CACHE["ts"] = now
+    if not fresh or not cached:
+        SERVER_CACHE["ts"] = now
     return results
 
 # --- Site Status Check ---
@@ -1214,34 +1231,9 @@ if __name__ == "__main__":
                 # Check remote servers
                 try:
                     async with httpx.AsyncClient() as client:
+                        # The endpoint counts hits and fires webhooks once per sample.
                         resp = await client.get(f"{base_url}/api/server-status", timeout=30)
-                        if resp.status_code == 200:
-                            servers = resp.json()
-                            for sid, srv in servers.items():
-                                if srv.get("online"):
-                                    metrics = {"cpu": srv.get("cpu", 0), "ram": srv.get("ram", 0), "disk": srv.get("disk", 0)}
-                                    config = get_widget_config_dict(sid)
-                                    hostname = srv.get("name", sid)
-                                    new = alert_service.check_metrics(hostname, sid, hostname, metrics, config)
-                                    alerts.extend(new)
-                                else:
-                                    # Offline check
-                                    config = get_widget_config_dict(sid)
-                                    if config.get("alertOfflineEnabled", True):
-                                        alert_key = f"{sid}|Offline"
-                                        should_alert, hits = alert_service._increment_consecutive(alert_key)
-                                        if should_alert:
-                                            alerts.append({
-                                                "widget_id": sid,
-                                                "widget_title": f"Server Status ({srv.get('name', sid)})",
-                                                "metric": "Доступность",
-                                                "value": 0,
-                                                "threshold": 0,
-                                                "unit": "",
-                                                "consecutive_hits": hits,
-                                                "consecutive_threshold": ALERT_CONSECUTIVE_THRESHOLD,
-                                                "description": f"Server Status ({srv.get('name', sid)}): сервер НЕДОСТУПЕН (Offline).\nАлерт сработал после {hits} последовательных проверок."
-                                            })
+                        resp.raise_for_status()
                 except Exception as e:
                     logger.warning(f"Background server-status check failed: {e}")
 

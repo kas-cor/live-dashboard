@@ -19,7 +19,7 @@ class ServerWidget extends BaseWidget {
       { key: 'showUptime', label: 'Показывать Uptime', type: 'checkbox' },
       { key: 'showLoad', label: 'Показывать Load', type: 'checkbox' },
       { key: '_alertSection', label: 'Мониторинг критических состояний', type: 'section' },
-      { key: 'alertOfflineEnabled', label: 'Следить за доступностью (online/offline)', type: 'checkbox' },
+      { key: 'alertOfflineEnabled', label: 'Опрос сервера по SSH (доступность и метрики)', type: 'checkbox' },
       { key: 'alertCpuEnabled', label: 'Следить за CPU', type: 'checkbox' },
       { key: 'alertCpuThreshold', label: 'Порог CPU (%)', type: 'range', min: 50, max: 100, step: 1 },
       { key: 'alertRamEnabled', label: 'Следить за RAM', type: 'checkbox' },
@@ -36,6 +36,10 @@ class ServerWidget extends BaseWidget {
   }
 
   async update() {
+    if (!this.getConfig('alertOfflineEnabled', true)) {
+      this.updateUI({ online: null });
+      return;
+    }
     let data;
     try {
       const res = await fetch(this.apiUrl, { cache: 'no-store' });
@@ -50,8 +54,6 @@ class ServerWidget extends BaseWidget {
       server.id = this.serverId;
       this.updateUI(server);
     }
-
-    this.element.querySelector('.last-update').textContent = new Date().toLocaleTimeString();
   }
 
   getFallback() {
@@ -60,7 +62,17 @@ class ServerWidget extends BaseWidget {
 
   updateUI(server) {
     const body = this.element.querySelector('.widget-body');
+    const hostEl = body.querySelector('.hostname-line');
+    const disabled = !this.getConfig('alertOfflineEnabled', true) || server.online === null;
+    body.querySelector('.server-metrics').style.display = disabled ? 'none' : '';
+    if (disabled) {
+      hostEl.textContent = 'Мониторинг отключён';
+      body.querySelectorAll('.alert-pending').forEach(el => el.remove());
+      this.element.querySelector('.last-update').textContent = '--:--';
+      return;
+    }
 
+    this.element.querySelector('.last-update').textContent = new Date().toLocaleTimeString();
     // Toggle metric visibility based on config
     const metrics = { cpu: 'metric-cpu', ram: 'metric-ram', disk: 'metric-disk', uptime: 'metric-uptime', load: 'metric-load' };
     for (const [key, cls] of Object.entries(metrics)) {
@@ -69,7 +81,6 @@ class ServerWidget extends BaseWidget {
     }
 
     // Hostname line
-    const hostEl = body.querySelector('.hostname-line');
     const statusClass = server.online ? 'status-online' : 'status-offline';
     const statusText = server.online ? 'Online' : 'Offline';
     if (hostEl) hostEl.innerHTML = '<span class="status-indicator ' + statusClass + '\"></span> ' + (server.name || server.id) + ' \u2014 ' + statusText;
