@@ -727,7 +727,10 @@ def ssh_collect(host, port=22, user="root"):
     try:
         bind_address = os.environ.get("SSH_BIND_ADDRESS", "").strip()
         cmd = [
-            "ssh", "-o", "StrictHostKeyChecking=no",
+            # The read-only host mount contains a config owned by a different UID.
+            "ssh", "-F", "/dev/null",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "UpdateHostKeys=no",
             "-o", "ConnectTimeout=5",
             "-o", "BatchMode=yes",
             "-b" if bind_address else None,
