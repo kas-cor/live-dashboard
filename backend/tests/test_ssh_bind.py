@@ -6,6 +6,18 @@ import backend
 
 
 class SSHBindAddressTests(unittest.TestCase):
+    def test_ignore_host_config_but_verify_known_hosts(self):
+        with patch.dict(os.environ, {"SSH_BIND_ADDRESS": ""}), \
+                patch("backend.subprocess.check_output", return_value=b"") as check_output:
+            backend.ssh_collect("192.0.2.1", 40222, "root")
+
+        command = check_output.call_args.args[0]
+        options = command[:command.index("root@192.0.2.1")]
+        self.assertEqual(options[:3], ["ssh", "-F", "/dev/null"])
+        self.assertIn("StrictHostKeyChecking=yes", options)
+        self.assertIn("UpdateHostKeys=no", options)
+        self.assertNotIn("-b", options)
+
     def test_configured_source_address_is_passed_to_ssh(self):
         output = (
             "0.1 0.2 0.3 1/10 1\n---\n"
